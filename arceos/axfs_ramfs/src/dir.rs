@@ -165,6 +165,27 @@ impl VfsNodeOps for DirNode {
         }
     }
 
+    fn rename(&self, _src_path: &str, _dst_path: &str) -> VfsResult {
+        log::debug!("rename at ramfs: from {} to {}", _src_path, _dst_path);
+
+        // we first find the src's parent.
+        // We assume that two path are in the same directory.
+        let self_arc =  self.this.upgrade().ok_or(VfsError::NotFound)?;
+        
+        let (parent_path, src_name) = _src_path.rsplit_once('/').unwrap_or(("", _src_path));
+
+        let parent = self_arc.lookup(parent_path).unwrap();
+        let dir: &DirNode = parent
+                                .as_any()
+                                .downcast_ref::<DirNode>().ok_or(VfsError::NotADirectory)?;
+        let src_last_path = _src_path.split("/").last().unwrap();
+        let dst_last_path = _dst_path.split("/").last().unwrap();
+        let mut guard = dir.children.write();
+        let remove_node = (*guard).remove(src_last_path).unwrap();
+        (*guard).insert(dst_last_path.into(), remove_node);
+        Ok(())
+    }
+
     axfs_vfs::impl_vfs_dir_default! {}
 }
 
