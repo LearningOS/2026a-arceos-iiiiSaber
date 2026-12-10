@@ -8,6 +8,7 @@ use axtask::current;
 use axtask::TaskExtRef;
 use axhal::paging::MappingFlags;
 use arceos_posix_api as api;
+use memory_addr::{MemoryAddr, VirtAddr, VirtAddrRange, align_up_4k};
 
 const SYS_IOCTL: usize = 29;
 const SYS_OPENAT: usize = 56;
@@ -140,7 +141,56 @@ fn sys_mmap(
     fd: i32,
     _offset: isize,
 ) -> isize {
-    unimplemented!("no sys_mmap!");
+
+    // length should be aligned up to 4K
+    
+    let size = align_up_4k(length);
+
+    let cur: axtask::CurrentTask = current();
+    let mut guard = cur.task_ext().aspace.lock();
+    let aspace = &mut (*guard);
+    let free_area = aspace.find_free_area(
+        VirtAddr::from_usize(0),
+        size + 0x1000 -1, 
+        VirtAddrRange::new(VirtAddr::from_usize(0), VirtAddr::from_usize(0xffffffff))
+    );
+
+    
+    if free_area.is_none() {
+        warn!("No eligible free area\n");
+        return -1;
+    }
+    info!("free area: {}", free_area.unwrap().align_up_4k().as_ptr() as usize);
+    match api::get_file_like(fd) {
+        Ok(file_like) => {
+            let mut content = alloc::vec![0u8; size];
+            (*file_like).read(&mut content);
+
+            if flags != MmapFlags::MAP_PRIVATE.bits() {
+                warn!("permission flag is not consistent\n");
+                return -1;
+            }
+
+            let protection_option = MmapProt::from_bits(prot);
+            if protection_option.is_none() {
+                warn!("convert flags failed\n");
+                return -1
+            }
+            
+            let page_flags = MappingFlags::from(protection_option.unwrap());
+
+            // map content into the memory
+            aspace.map_alloc(
+                free_area.unwrap().align_up_4k(),
+                size,
+                page_flags, 
+                true
+            );
+            aspace.write(free_area.unwrap().align_up_4k(), &mut content);
+            free_area.unwrap().align_up_4k().as_ptr() as isize
+        },
+        Err(_) => return -1
+    }
 }
 
 fn sys_openat(dfd: c_int, fname: *const c_char, flags: c_int, mode: api::ctypes::mode_t) -> isize {

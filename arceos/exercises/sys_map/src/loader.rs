@@ -52,12 +52,14 @@ pub fn load_user_app(fname: &str, uspace: &mut AddrSpace) -> io::Result<usize> {
 
 fn load_elf_phdrs(file: &mut File) -> io::Result<(Vec<ProgramHeader>, usize, usize, usize)> {
     let mut buf: [u8; ELF_HEAD_BUF_SIZE] = [0; ELF_HEAD_BUF_SIZE];
+    
+    // read first ELF_HEAD_BUF_SIZE bytes as elf_header
     file.read(&mut buf)?;
 
     let ehdr = ElfBytes::<AnyEndian>::parse_elf_header(&buf[..]).unwrap();
     info!("e_entry: {:#X}", ehdr.e_entry);
 
-    let phnum = ehdr.e_phnum as usize;
+    let phnum: usize = ehdr.e_phnum as usize;
     // Validate phentsize before trying to read the table so that we can error early for corrupted files
     let entsize = ProgramHeader::validate_entsize(ehdr.class, ehdr.e_phentsize as usize).unwrap();
     let size = entsize.checked_mul(phnum).unwrap();
