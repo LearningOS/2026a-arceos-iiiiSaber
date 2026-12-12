@@ -239,12 +239,14 @@ fn init_allocator() {
 
     let mut max_region_size = 0;
     let mut max_region_paddr = 0.into();
+    // find a maximum free memory region.
     for r in memory_regions() {
         if r.flags.contains(MemRegionFlags::FREE) && r.size > max_region_size {
             max_region_size = r.size;
             max_region_paddr = r.paddr;
         }
     }
+    // use that region as the all space of allocator
     for r in memory_regions() {
         if r.flags.contains(MemRegionFlags::FREE) && r.paddr == max_region_paddr {
             alt_axalloc::global_init(phys_to_virt(r.paddr).as_usize(), r.size);

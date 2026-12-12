@@ -1,4 +1,5 @@
 use alloc::sync::Arc;
+use axhal::mem::VirtAddr;
 use core::ffi::c_int;
 
 use axerrno::{LinuxError, LinuxResult};

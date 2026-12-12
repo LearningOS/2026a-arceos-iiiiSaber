@@ -24,7 +24,8 @@ use csrs::{RiscvCsrTrait, CSR};
 use vcpu::_run_guest;
 use sbi::SbiMessage;
 use loader::load_vm_image;
-use axhal::mem::PhysAddr;
+use axhal::mem::{MemoryAddr, PAGE_SIZE_4K, PhysAddr, VirtAddr};
+use axhal::paging::MappingFlags;
 use crate::regs::GprIndex::{A0, A1};
 
 const VM_ENTRY: usize = 0x8020_0000;
@@ -34,7 +35,7 @@ fn main() {
     ax_println!("Hypervisor ...");
 
     // A new address space for vm.
-    let mut uspace = axmm::new_user_aspace().unwrap();
+    let mut uspace: axmm::AddrSpace = axmm::new_user_aspace().unwrap();
 
     // Load vm binary file into address space.
     if let Err(e) = load_vm_image("/sbin/skernel2", &mut uspace) {
@@ -50,7 +51,7 @@ fn main() {
     prepare_vm_pgtable(ept_root);
 
     // Kick off vm and wait for it to exit.
-    while !run_guest(&mut ctx) {
+    while !run_guest(&mut ctx, &mut uspace) {
     }
 
     panic!("Hypervisor ok!");
@@ -67,16 +68,16 @@ fn prepare_vm_pgtable(ept_root: PhysAddr) {
     }
 }
 
-fn run_guest(ctx: &mut VmCpuRegisters) -> bool {
+fn run_guest(ctx: &mut VmCpuRegisters, uspace: &mut axmm::AddrSpace) -> bool {
     unsafe {
         _run_guest(ctx);
     }
 
-    vmexit_handler(ctx)
+    vmexit_handler(ctx, uspace)
 }
 
 #[allow(unreachable_code)]
-fn vmexit_handler(ctx: &mut VmCpuRegisters) -> bool {
+fn vmexit_handler(ctx: &mut VmCpuRegisters, uspace: &mut axmm::AddrSpace) -> bool {
     use scause::{Exception, Trap};
 
     let scause = scause::read();
@@ -102,16 +103,54 @@ fn vmexit_handler(ctx: &mut VmCpuRegisters) -> bool {
             }
         },
         Trap::Exception(Exception::IllegalInstruction) => {
-            panic!("Bad instruction: {:#x} sepc: {:#x}",
-                stval::read(),
-                ctx.guest_regs.sepc
-            );
+            // guest execute 
+            // f14025f3      csrr    a1, mhartid
+            // but it is a m-mode instruction, so cpu issue a interrupt
+            // with scause = Exception::IllegalInstruction.
+            // So we should emulate that. I.e., we execute in HS mode, and 
+            // return back and guest can execute continuing with right result.
+            // In this example, we put the hart id into guest's a1 register.
+            if stval::read() == 0xf14025f3 {
+                ctx.guest_regs.gprs.set_reg(A1, 0x1234);
+                // update the return address according sepc
+                ctx.guest_regs.sepc += 4;
+            } else {
+                panic!("Bad instruction: {:#x} sepc: {:#x}",
+                    stval::read(),
+                    ctx.guest_regs.sepc
+                );
+            }
         },
         Trap::Exception(Exception::LoadGuestPageFault) => {
-            panic!("LoadGuestPageFault: stval{:#x} sepc: {:#x}",
-                stval::read(),
-                ctx.guest_regs.sepc
-            );
+            // Guest execute 
+            // ld      a0, 0x40(zero)
+            // But in we don't map the page in the H page table `hgatp` .
+            // So cpu also issue an exception when access the PTE, 
+            // and we will emulate in HS mode.
+            
+            // uspace holds the Stage-2 page table (`hgatp`).
+            let fault_addr = VirtAddr::from(stval::read());
+            if fault_addr.as_usize() == 0x40 {
+                uspace
+                    .map_alloc(
+                        fault_addr.align_down_4k(),
+                        PAGE_SIZE_4K,
+                        MappingFlags::READ | MappingFlags::WRITE | MappingFlags::USER,
+                        true,
+                    )
+                    .unwrap();
+                let buf = 0x6688u64.to_le_bytes();
+                uspace.write(fault_addr, &buf).unwrap();
+                unsafe {
+                    core::arch::riscv64::hfence_gvma_all();
+                }
+            } else {
+                panic!(
+                    "LoadGuestPageFault: stval: {:#x} sepc: {:#x}",
+                    stval::read(),
+                    ctx.guest_regs.sepc
+                );
+            }
         },
         _ => {
             panic!(
@@ -133,6 +172,9 @@ fn prepare_guest_context(ctx: &mut VmCpuRegisters) {
     // Set Guest bit in order to return to guest mode.
     hstatus.modify(hstatus::spv::Guest);
     // Set SPVP bit in order to accessing VS-mode memory from HS-mode.
+    // it answer that When I access a guest address from HS-mode, should the 
+    // CPU check permissions as if the access came from the guest kernel or a 
+    // guest app?
     hstatus.modify(hstatus::spvp::Supervisor);
     CSR.hstatus.write_value(hstatus.get());
     ctx.guest_regs.hstatus = hstatus.get();
